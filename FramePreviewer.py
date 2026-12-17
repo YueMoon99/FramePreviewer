@@ -1,448 +1,542 @@
+"""FramePreviewer — desktop image sequence player by 舟午YueMoon."""
+import math
 import sys
-import os
-import re
-import glob
-import ctypes
-from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
-                             QHBoxLayout, QGraphicsView, QGraphicsScene,
-                             QComboBox, QLabel, QPushButton, QFileDialog, QGraphicsItem)
-from PyQt6.QtCore import (Qt, QTimer, QThread, pyqtSignal, QPointF, QRectF, QEvent)
-from PyQt6.QtGui import (QPixmap, QImage, QIcon, QPainter, QColor, QPen, QBrush, 
-                         QTransform, QKeySequence, QShortcut, QPolygonF)
+from pathlib import Path
+from time import perf_counter
 
-# 字典
-LANG = {
-    'cn': {
-        'title': '序列帧预览器',
-        'fps': '帧速率:',
-        'bg': '背景:',
-        'zoom': '缩放:',
-        'fit': '适应窗口',
-        'bg_grid': '透明网格',
-        'bg_black': '纯黑',
-        'bg_white': '纯白',
-        'bg_green': '纯绿',
-        'bg_red': '纯红',
-        'bg_blue': '纯蓝',
-        'lang_btn': 'English', 
-        'hint': '拖入序列的任意一帧即可！'
-    },
-    'en': {
-        'title': 'Image Sequence Previewer',
-        'fps': 'FPS:',
-        'bg': 'Background:',
-        'zoom': 'Zoom:',
-        'fit': 'Fit Window',
-        'bg_grid': 'Grid',
-        'bg_black': 'Black',
-        'bg_white': 'White',
-        'bg_green': 'Green',
-        'bg_red': 'Red',
-        'bg_blue': 'Blue',
-        'lang_btn': '中文',
-        'hint': 'Drop any frame of the sequence here!'
-    }
-}
-
-def resource_path(relative_path):
-    try:
-        base_path = sys._MEIPASS
-    except Exception:
-        base_path = os.path.abspath(".")
-    return os.path.join(base_path, relative_path)
-
-class CacheWorker(QThread):
-    progress = pyqtSignal(int)
-    frame_loaded = pyqtSignal(int, QImage)
-    finished_caching = pyqtSignal()
-
-    def __init__(self, file_list):
-        super().__init__()
-        self.file_list = file_list
-        self.is_running = True
-
-    def run(self):
-        for i, file_path in enumerate(self.file_list):
-            if not self.is_running:
-                break
-            img = QImage(file_path)
-            self.frame_loaded.emit(i, img)
-            self.progress.emit(i + 1)
-        self.finished_caching.emit()
-
-    def stop(self):
-        self.is_running = False
-
-class TimelineBar(QWidget):
-    seek_frame = pyqtSignal(int)
-
-    def __init__(self):
-        super().__init__()
-        self.setFixedHeight(12)
-        self.total_frames = 1
-        self.cached_frames = 0
-        self.current_frame = 0
-
-    def set_data(self, total, cached, current):
-        self.total_frames = max(1, total)
-        self.cached_frames = cached
-        self.current_frame = current
-        self.update()
-
-    def paintEvent(self, event):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        width = self.width()
-        height = self.height()
-        painter.fillRect(0, 0, width, height, QColor(60, 60, 60))
-        cache_width = int((self.cached_frames / self.total_frames) * width)
-        painter.fillRect(0, 0, cache_width, height, QColor(0, 200, 0))
-        playhead_x = (self.current_frame / self.total_frames) * width
-        painter.setPen(QPen(QColor(255, 50, 50), 1.5))
-        painter.drawLine(int(playhead_x), 0, int(playhead_x), height)
-        painter.setBrush(QBrush(QColor(255, 50, 50)))
-        painter.setPen(Qt.PenStyle.NoPen)
-        triangle = QPolygonF([
-            QPointF(playhead_x - 5, 0),
-            QPointF(playhead_x + 5, 0),
-            QPointF(playhead_x, 6)
-        ])
-        painter.drawPolygon(triangle)
-
-    def mousePressEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton:
-            self._update_frame_from_mouse(event.pos().x())
-
-    def mouseMoveEvent(self, event):
-        if event.buttons() & Qt.MouseButton.LeftButton:
-            self._update_frame_from_mouse(event.pos().x())
-
-    def _update_frame_from_mouse(self, x):
-        if self.total_frames <= 1:
-            return
-        frame_idx = int((x / self.width()) * self.total_frames)
-        frame_idx = max(0, min(frame_idx, self.total_frames - 1))
-        self.seek_frame.emit(frame_idx)
+from cache import Cache
+from canvas import Preview
+from dialogs import ExportDialog, show_help
+from media import FRAME, ExportWorker, advance, discover, read_image_custom
+from qt import C, G, Qt, W, Slot
+from studio import Dock, Header
+from style import STYLE, icon, label
+from updates import VERSION
 
 
-class PreviewView(QGraphicsView):
-    files_dropped = pyqtSignal(str)
-    toggle_play = pyqtSignal()
-    zoom_changed = pyqtSignal(float)
-
-    def __init__(self, scene):
-        super().__init__(scene)
+class SequenceViewer(W.QWidget):
+    def __init__(self, settings=None, tray=True):
+        flags = Qt.WindowType
+        super().__init__(None, flags.Window | flags.FramelessWindowHint | flags.NoDropShadowWindowHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAcceptDrops(True)
-        self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
-        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
-        self.bg_mode = 'grid'
-        self._press_pos = None
-        self.show_hint = True 
-        self.hint_text = ""
-        self.grid_brush = self._create_grid_brush()
-    
-    def _create_grid_brush(self):
-        pixmap = QPixmap(20, 20)
-        painter = QPainter(pixmap)
-        painter.fillRect(0, 0, 10, 10, QColor(200, 200, 200))
-        painter.fillRect(10, 10, 10, 10, QColor(200, 200, 200))
-        painter.fillRect(10, 0, 10, 10, QColor(255, 255, 255))
-        painter.fillRect(0, 10, 10, 10, QColor(255, 255, 255))
-        painter.end()
-        return QBrush(pixmap)
-
-    def drawBackground(self, painter, rect):
-        if self.bg_mode == 'grid':
-            painter.fillRect(rect, self.grid_brush)
-        else:
-            colors = {
-                'black': QColor(0, 0, 0), 'white': QColor(255, 255, 255),
-                'green': QColor(0, 255, 0), 'red': QColor(255, 0, 0), 'blue': QColor(0, 0, 255)
-            }
-            painter.fillRect(rect, colors.get(self.bg_mode, QColor(0,0,0)))
-
-    def drawForeground(self, painter, rect):
-        if self.show_hint:
-            painter.setTransform(QTransform())
-            painter.setPen(QColor(150, 150, 150))
-            font = painter.font()
-            font.setPointSize(14)
-            painter.setFont(font)
-            painter.drawText(self.viewport().rect(), Qt.AlignmentFlag.AlignCenter, self.hint_text)
-
-    def dragEnterEvent(self, event):
-        if event.mimeData().hasUrls():
-            event.acceptProposedAction()
-
-    def dragMoveEvent(self, event):
-        if event.mimeData().hasUrls():
-            event.acceptProposedAction()
-
-    def dropEvent(self, event):
-        urls = event.mimeData().urls()
-        if urls:
-            file_path = urls[0].toLocalFile()
-            self.files_dropped.emit(file_path)
-
-    def wheelEvent(self, event):
-        zoom_in_factor = 1.15
-        zoom_out_factor = 1 / zoom_in_factor
-        if event.angleDelta().y() > 0:
-            zoom_factor = zoom_in_factor
-        else:
-            zoom_factor = zoom_out_factor
-        self.scale(zoom_factor, zoom_factor)
-        current_scale = self.transform().m11()
-        self.zoom_changed.emit(current_scale * 100)
-
-    def mousePressEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton:
-            self._press_pos = event.pos()
-        super().mousePressEvent(event)
-
-    def mouseReleaseEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton and self._press_pos is not None:
-            if (event.pos() - self._press_pos).manhattanLength() < 5:
-                self.toggle_play.emit()
-        super().mouseReleaseEvent(event)
-
-
-class SequenceViewer(QMainWindow):
-    def __init__(self):
-        super().__init__()
-        self.lang = 'cn'
-        self.frames_ram = []
+        self.setMinimumSize(640, 380)
+        self.resize(1080, 720)
+        self.setWindowIcon(icon('logo'))
+        self.setStyleSheet(STYLE)
+        self.settings = settings if settings is not None else C.QSettings('YueMoon', 'FramePreviewer')
+        self.lang = self.settings.value('language', 'cn')
         self.file_list = []
         self.current_index = 0
         self.is_playing = False
-        self.cache_worker = None
-        self.init_ui()
-        self.init_timer()
-        self.update_language()
-        icon_path = resource_path("favicon.ico")
-        if os.path.exists(icon_path):
-            self.setWindowIcon(QIcon(icon_path))
+        self.waiting = False
+        self.closing = False
+        self.export_thread = None
+        self.tray_icon = None
+        self.cache = Cache(self)
+        self.cache.changed.connect(self._frame_ready)
+        self.cache.pressure_changed.connect(self._cache_progress)
+        self.progress_timer = C.QTimer(self)
+        self.progress_timer.setSingleShot(True)
+        self.progress_timer.setInterval(80)
+        self.progress_timer.timeout.connect(self._cache_progress)
+        self.timer = C.QTimer(self)
+        self.timer.setSingleShot(True)
+        self.timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self.timer.timeout.connect(self._tick)
 
-    def init_ui(self):
-        self.setWindowTitle("序列帧预览器")
-        self.resize(800, 600)
-        main_widget = QWidget()
-        self.setCentralWidget(main_widget)
-        layout = QVBoxLayout(main_widget)
+        self.title_bar = Header(self)
+        self.btn_hide_ui = self.title_bar.focus
+        self.view = Preview()
+        self.view.open_file.connect(self.open_file)
+        self.view.toggle_play.connect(self.toggle_playback)
+        self.bottom_widget = Dock(self)
+        self.timeline = self.bottom_widget.timeline
+        self.view.zoom_changed.connect(self._sync_zoom)
+        self.fps = float(self.bottom_widget.fps.currentData())
+        self.frame_error = False
+        self.notice = label()
+        self.notice.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.notice.setWordWrap(True)
+        self.notice.setStyleSheet('background:#39292b; color:#ffc2ad; padding:7px 15px;')
+        self.notice.hide()
+        layout = W.QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
-        self.scene = QGraphicsScene()
-        self.view = PreviewView(self.scene)
-        self.view.files_dropped.connect(self.load_sequence)
-        self.view.toggle_play.connect(self.toggle_playback)
-        self.view.zoom_changed.connect(self.on_view_zoomed)
-        self.pixmap_item = self.scene.addPixmap(QPixmap())
-        self.pixmap_item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsMovable, True)
-        layout.addWidget(self.view)
-        bottom_widget = QWidget()
-        bottom_layout = QVBoxLayout(bottom_widget)
-        bottom_layout.setContentsMargins(5, 5, 5, 5)
-        self.timeline = TimelineBar()
-        self.timeline.seek_frame.connect(self.seek_to_frame)
-        bottom_layout.addWidget(self.timeline)
-        control_layout = QHBoxLayout()
-        self.lbl_fps = QLabel()
-        self.cb_fps = QComboBox()
-        self.cb_fps.addItems(['10', '24', '25', '29.97', '30', '60', '90', '120'])
-        self.cb_fps.setCurrentText('25')
-        self.cb_fps.currentTextChanged.connect(self.update_timer_interval)
-        control_layout.addWidget(self.lbl_fps)
-        control_layout.addWidget(self.cb_fps)
-        self.lbl_bg = QLabel()
-        self.cb_bg = QComboBox()
-        self.cb_bg.currentIndexChanged.connect(self.change_background)
-        control_layout.addWidget(self.lbl_bg)
-        control_layout.addWidget(self.cb_bg)
-        self.lbl_zoom = QLabel()
-        self.cb_zoom = QComboBox()
-        self.cb_zoom.setEditable(True)
-        self.cb_zoom.lineEdit().returnPressed.connect(self.apply_manual_zoom)
-        self.cb_zoom.activated.connect(self.apply_manual_zoom)
-        self.cb_zoom.setCurrentText(LANG[self.lang]['fit'])
-        control_layout.addWidget(self.lbl_zoom)
-        control_layout.addWidget(self.cb_zoom)
-        control_layout.addStretch()
-        self.btn_lang = QPushButton()
-        self.btn_lang.clicked.connect(self.switch_language)
-        control_layout.addWidget(self.btn_lang)
-        bottom_layout.addLayout(control_layout)
-        layout.addWidget(bottom_widget)
-        QShortcut(QKeySequence(Qt.Key.Key_Space), self, self.toggle_playback)
-        QShortcut(QKeySequence(Qt.Key.Key_Left), self, self.prev_frame)
-        QShortcut(QKeySequence(Qt.Key.Key_Right), self, self.next_frame)
+        layout.addWidget(self.title_bar)
+        layout.addWidget(self.notice)
+        layout.addWidget(self.view, 1)
+        layout.addWidget(self.bottom_widget)
+        if tray and W.QSystemTrayIcon.isSystemTrayAvailable():
+            self._init_tray()
+        self._shortcuts()
+        self.update_language()
+        self.view.setFocus()
 
-    def init_timer(self):
-        self.timer = QTimer()
-        self.timer.setTimerType(Qt.TimerType.PreciseTimer)
-        self.timer.timeout.connect(self.next_frame)
-        self.update_timer_interval()
-
-    def update_timer_interval(self):
-        try:
-            fps = float(self.cb_fps.currentText())
-            self.timer.setInterval(int(1000 / fps))
-        except ValueError:
-            pass
+    def text(self, cn, en):
+        return en if self.lang == 'en' else cn
 
     def update_language(self):
-        t = LANG[self.lang]
-        self.setWindowTitle(t['title'])
-        self.lbl_fps.setText(t['fps'])
-        self.lbl_bg.setText(t['bg'])
-        self.lbl_zoom.setText(t['zoom'])
-        self.btn_lang.setText(t['lang_btn'])
-        bg_idx = self.cb_bg.currentIndex()
-        self.cb_bg.blockSignals(True)
-        self.cb_bg.clear()
-        self.cb_bg.addItems([t['bg_grid'], t['bg_black'], t['bg_white'], t['bg_green'], t['bg_red'], t['bg_blue']])
-        self.cb_bg.setCurrentIndex(max(0, bg_idx))
-        self.cb_bg.blockSignals(False)
-        self.view.hint_text = t['hint']
-        self.view.viewport().update()
-        zoom_text = self.cb_zoom.currentText()
-        self.cb_zoom.blockSignals(True)
-        self.cb_zoom.clear()
-        self.cb_zoom.addItems(['10%', '25%', '50%', '75%', '100%', '150%', '200%', t['fit']])
-        if zoom_text in [LANG['cn']['fit'], LANG['en']['fit']]:
-            self.cb_zoom.setCurrentText(t['fit'])
-        else:
-            self.cb_zoom.setCurrentText(zoom_text)
-        self.cb_zoom.blockSignals(False)
+        tr = self.text
+        self.setWindowTitle(f'FramePreviewer {VERSION}  ·  ' + tr('序列帧预览器', 'Image sequence player'))
+        self.title_bar.sync(self)
+        self.bottom_widget.sync(self)
+        self.view.heading.setText(tr('拖入序列中的任意一帧', 'Drop any frame here'))
+        self.view.hint.setText(tr('自动识别同一文件夹中的编号序列', 'Find numbered frames in the same folder automatically'))
+        self.view.browse.setText(tr('打开序列', 'Open sequence') + '    Ctrl+O')
+        if self.file_list:
+            self.bottom_widget.sync_frame(self)
+        if self.tray_icon:
+            self.action_show.setText(tr('恢复界面', 'Restore UI'))
+            self.action_quit.setText(tr('完全退出', 'Quit'))
 
     def switch_language(self):
-        self.lang = 'en' if self.lang == 'cn' else 'cn'
+        self.lang = self.text('en', 'cn')
+        self.settings.setValue('language', self.lang)
         self.update_language()
 
-    def change_background(self):
-        idx = self.cb_bg.currentIndex()
-        modes = ['grid', 'black', 'white', 'green', 'red', 'blue']
-        self.view.bg_mode = modes[idx]
-        self.view.scene().invalidate()
-
-    def on_view_zoomed(self, percentage):
-        self.cb_zoom.blockSignals(True)
-        self.cb_zoom.setCurrentText(f"{percentage:.1f}%")
-        self.cb_zoom.blockSignals(False)
-
-    def apply_manual_zoom(self):
-        text = self.cb_zoom.currentText()
-        t = LANG[self.lang]
-        if text == t['fit']:
-            self.fit_to_window()
-        else:
-            try:
-                val = float(text.replace('%', ''))
-                scale_factor = val / 100.0
-                self.view.setTransform(QTransform().scale(scale_factor, scale_factor))
-            except ValueError:
-                pass
-
-    def fit_to_window(self):
-        if self.pixmap_item.pixmap().isNull():
-            return
-        self.view.fitInView(self.scene.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
-        current_scale = self.view.transform().m11() * 100
-        self.cb_zoom.blockSignals(True)
-        self.cb_zoom.setCurrentText(LANG[self.lang]['fit'])
-        self.cb_zoom.blockSignals(False)
+    def _shortcuts(self):
+        for key, callback in (
+            ('Ctrl+O', self.open_file), ('F5', self.refresh_sequence), ('Ctrl+E', self.open_export_dialog),
+            ('Ctrl+Q', self.force_quit), ('F1', self.show_help_dialog), ('H', self.toggle_ui_visibility),
+            ('Esc', self.restore_ui_visibility), ('Space', self.toggle_playback),
+            ('Left', self.prev_frame), ('Right', self.next_frame), ('Home', self.jump_in), ('End', self.jump_out),
+            ('I', self.mark_in_point), ('O', self.mark_out_point), ('R', self.reset_range),
+            ('F', self.fit_to_window), ('1', self.actual_size),
+        ):
+            shortcut = G.QShortcut(G.QKeySequence(key), self)
+            shortcut.setAutoRepeat(key in ('Left', 'Right'))
+            shortcut.activated.connect(callback)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        if self.cb_zoom.currentText() in [LANG['cn']['fit'], LANG['en']['fit']]:
-            self.fit_to_window()
+        if any((event.oldSize().width() < edge) != (event.size().width() < edge)
+               for edge in (740, 860, 940)):
+            self.title_bar.sync(self)
 
-    def load_sequence(self, file_path):
-        directory = os.path.dirname(file_path)
-        filename = os.path.basename(file_path)
-        match = re.match(r'^(.*?)(\d+)(\.[a-zA-Z0-9]+)$', filename)
-        if match:
-            prefix, _, ext = match.groups()
-            pattern = os.path.join(directory, f"{prefix}*{ext}")
-            files = glob.glob(pattern)
-            files.sort(key=lambda x: int(re.search(r'(\d+)(?=\.[^.]+$)', x).group(1)))
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == C.QEvent.Type.WindowStateChange:
+            self.title_bar.sync_maximized(self)
+
+    def _init_tray(self):
+        self.tray_icon = W.QSystemTrayIcon(self.windowIcon(), self)
+        self.tray_icon.setToolTip(f'FramePreviewer {VERSION}')
+        self.tray_menu = W.QMenu(self)
+        self.action_show = self.tray_menu.addAction('')
+        self.action_show.triggered.connect(self.restore_panel)
+        self.tray_menu.addSeparator()
+        self.action_quit = self.tray_menu.addAction('')
+        self.action_quit.triggered.connect(self.force_quit)
+        self.tray_icon.setContextMenu(self.tray_menu)
+        self.tray_icon.activated.connect(self._tray_activated)
+        self.tray_icon.show()
+
+    def _tray_activated(self, reason):
+        if reason == W.QSystemTrayIcon.ActivationReason.DoubleClick:
+            self.restore_panel()
+
+    def restore_panel(self):
+        self.restore_ui_visibility()
+        if self.isMinimized():
+            self.showNormal()
         else:
-            files = [file_path]
+            self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def closeEvent(self, event):
+        self._set_playing(False)
+        if self.tray_icon and not self.closing and W.QSystemTrayIcon.isSystemTrayAvailable():
+            self.hide()
+            event.ignore()
+            return
+        self.shutdown()
+        event.accept()
+
+    def force_quit(self):
+        self.shutdown()
+        self.close()
+        W.QApplication.quit()
+
+    def shutdown(self):
+        if self.closing:
+            return
+        self.closing = True
+        self._set_playing(False)
+        self.settings.sync()
+        if self.tray_icon:
+            self.tray_icon.hide()
+        if self.export_thread is not None:
+            self.export_thread.cancel()
+            self.export_thread.wait()
+        self.title_bar.startup.stop()
+        self.title_bar.reset_status.stop()
+        self.progress_timer.stop()
+        self.cache.shutdown()
+
+    @property
+    def is_ui_hidden(self):
+        return self.view.pure
+
+    def toggle_ui_visibility(self):
+        if self.view.image.isNull() and not self.is_ui_hidden:
+            return
+        self.view.pure = not self.view.pure
+        self.view.setFocus()
+        W.QToolTip.hideText()
+        self.notice.hide()
+        self.title_bar.setVisible(not self.is_ui_hidden)
+        self.bottom_widget.setVisible(not self.is_ui_hidden)
+        self.view.empty.hide()
+        if not self.is_ui_hidden:
+            self.bottom_widget.sync_frame(self)
+            self._cache_progress()
+        self.layout().activate()
+        self.view.update()
+
+    def restore_ui_visibility(self):
+        if self.is_ui_hidden:
+            self.toggle_ui_visibility()
+        else:
+            self.notice.hide()
+            self._sync_zoom()
+            self.view.setFocus()
+
+    def _error(self, message, *, frame_error=False):
+        if self.is_ui_hidden:
+            self.restore_ui_visibility()
+        self.frame_error = frame_error
+        self.notice.setText(message)
+        self.notice.show()
+
+    def open_file(self):
+        title = self.text('打开序列中的任意一帧', 'Open any image in the sequence')
+        folder = str(self.file_list[0].parent) if self.file_list else ''
+        filters = self.text('图片', 'Images') + ' (*.png *.jpg *.jpeg *.exr *.tif *.tiff *.bmp *.webp *.tga *.gif);;*'
+        path, _ = W.QFileDialog.getOpenFileName(self, title, folder, filters)
+        if path:
+            self.load_sequence(path)
+
+    def dragEnterEvent(self, event):
+        if any(url.isLocalFile() for url in event.mimeData().urls()):
+            event.acceptProposedAction()
+            self.view.over = True
+            self.view.update()
+
+    def dragLeaveEvent(self, event):
+        self.view.over = False
+        self.view.update()
+
+    def dropEvent(self, event):
+        self.view.over = False
+        self.view.update()
+        for url in event.mimeData().urls():
+            if url.isLocalFile():
+                if self.load_sequence(url.toLocalFile()):
+                    event.acceptProposedAction()
+                break
+
+    def load_sequence(self, source):
+        # Validate before touching the old session, so a failed drop isn't destructive.
+        try:
+            files, labels = discover(source)
+            first = read_image_custom(files[0])
+            if first.isNull():
+                raise OSError(files[0].name)
+        except (OSError, ValueError, MemoryError) as exc:
+            self._error(self.text('无法打开，原预览已保留：', 'Cannot open. Preview unchanged: ') + str(exc))
+            return False
+        self._set_playing(False)
+        self.notice.hide()
+        self.frame_error = False
         self.file_list = files
-        self.frames_ram = [None] * len(files)
         self.current_index = 0
-        self.is_playing = False
-        self.timer.stop()
-        self.view.show_hint = False
-        self.pixmap_item.setPos(0, 0)
+        self.waiting = False
+        self.timeline.reset(labels)
+        self.cache.reset(files, first)
+        self.timeline.mark_cached(0, True)
+        self.view.show_image(first)
         self.fit_to_window()
-        self.timeline.set_data(len(self.file_list), 1, 0)
-        if self.cache_worker and self.cache_worker.isRunning():
-            self.cache_worker.stop()
-            self.cache_worker.wait()
-        first_img = QImage(self.file_list[0])
-        first_pixmap = QPixmap.fromImage(first_img)
-        self.frames_ram[0] = first_pixmap
-        self.show_frame(0)
-        img_w, img_h = first_pixmap.width(), first_pixmap.height()
-        self.scene.setSceneRect(0, 0, img_w, img_h)
-        self.timeline.set_data(len(self.file_list), 1, 0)
-        self.pixmap_item.setPos(0, 0)
-        self.fit_to_window()
-        self.timeline.set_data(len(self.file_list), 1, 0)
-        if len(self.file_list) > 1:
-            self.cache_worker = CacheWorker(self.file_list)
-            self.cache_worker.frame_loaded.connect(self.on_frame_cached)
-            self.cache_worker.progress.connect(self.update_cache_progress)
-            self.cache_worker.start()
+        self.update_language()
+        self.cache.request(0, 0, self.timeline.out_point)
+        self.view.setFocus()
+        return True
 
-    def on_frame_cached(self, index, qimage):
-        self.frames_ram[index] = QPixmap.fromImage(qimage)
+    def refresh_sequence(self):
+        if self.file_list:
+            source = next((p for p in self.file_list if p.is_file()), self.file_list[0])
+            self.load_sequence(source)
 
-    def update_cache_progress(self, cached_count):
-        self.timeline.set_data(len(self.file_list), cached_count, self.current_index)
+    def clear_sequence(self):
+        self.restore_ui_visibility()
+        self._set_playing(False)
+        self.progress_timer.stop()
+        self.cache.reset()
+        self.file_list = []
+        self.current_index = 0
+        self.waiting = False
+        self.timeline.reset([])
+        self.view.show_image(G.QImage())
+        self.view.set_zoom()
+        self.update_language()
+
+    def change_background(self):
+        self.view.background = self.bottom_widget.background.currentData()
+        self.view.update()
+        self.view.setFocus()
+
+    def _sync_zoom(self):
+        self.bottom_widget.sync_zoom(self.view.zoom)
+
+    def apply_manual_zoom(self):
+        combo = self.bottom_widget.zoom
+        text = combo.currentText().strip()
+        if text == combo.itemText(0):
+            self.fit_to_window()
+        else:
+            try:
+                scale = float(text.rstrip('%')) / 100
+                if not math.isfinite(scale) or scale <= 0:
+                    raise ValueError
+            except ValueError:
+                self._sync_zoom()
+            else:
+                self.view.set_zoom(scale)
+        self.view.setFocus()
+
+    def fit_to_window(self):
+        self.view.set_zoom()
+
+    def actual_size(self):
+        self.view.set_zoom(1.0)
+
+    @property
+    def can_export(self):
+        return (bool(self.file_list) and not self.waiting and not self.view.image.isNull()
+                and self.export_thread is None and not self.closing)
+
+    def _display(self, image):
+        self.waiting = False
+        if image.isNull():
+            self._set_playing(False)
+            self._error(self.text('无法解码：', 'Cannot decode: ') + self.file_list[self.current_index].name,
+                        frame_error=True)
+        elif self.frame_error:
+            # A good frame resolves a decoder error, not a failed open, refresh or export.
+            self.frame_error = False
+            self.notice.hide()
+        self.view.show_image(image)
+        self.btn_hide_ui.setEnabled(not image.isNull())
+        self.title_bar.export.setEnabled(self.can_export)
+        if not self.is_ui_hidden:
+            self.bottom_widget.sync_frame(self)
+
+    def _cache_progress(self):
+        if self.file_list and not self.closing and not self.is_ui_hidden:
+            self.bottom_widget.sync_cache(self)
+            self.timeline.update()
+
+    @Slot(int)
+    def _frame_ready(self, index):
+        if self.closing:
+            return
+        image = self.cache.images[index]
+        self.timeline.mark_cached(index, not image.isNull())
+        if len(self.cache.images) == len(self.file_list):
+            self.progress_timer.stop()
+            self._cache_progress()
+        elif not self.progress_timer.isActive():
+            self.progress_timer.start()
+        if index == self.current_index:
+            self._display(image)
+            if self.is_playing and not self.timer.isActive():
+                self._schedule_tick(reset=True)
+
+    def _request(self, index):
+        self.current_index = index
+        t = self.timeline
+        image = self.cache.request(index, t.in_point, t.out_point)
+        if image is not None:
+            self._display(image)
+        else:
+            self.waiting = True
+            self.title_bar.export.setEnabled(False)
+            t.index = index
+            t.update()
+
+    def seek_to_frame(self, index):
+        if self.file_list:
+            self._set_playing(False)
+            self._request(max(0, min(index, len(self.file_list) - 1)))
+
+    def range_changed(self):
+        if self.file_list:
+            if self.is_playing and self.timeline.in_point == self.timeline.out_point:
+                self.jump_in()
+            self.timeline.update()
+            self.cache.request(self.current_index, self.timeline.in_point, self.timeline.out_point)
+
+    def mark_in_point(self):
+        self.timeline.in_point = min(self.current_index, self.timeline.out_point)
+        self.range_changed()
+
+    def mark_out_point(self):
+        self.timeline.out_point = max(self.current_index, self.timeline.in_point)
+        self.range_changed()
+
+    def reset_range(self):
+        self.timeline.in_point = 0
+        self.timeline.out_point = max(0, len(self.file_list) - 1)
+        self.range_changed()
+
+    def jump_in(self):
+        self.seek_to_frame(self.timeline.in_point)
+
+    def jump_out(self):
+        self.seek_to_frame(self.timeline.out_point)
+
+    def _adjacent(self, direction):
+        return advance(self.current_index, self.timeline.in_point, self.timeline.out_point, direction)
+
+    def next_frame(self):
+        self.seek_to_frame(self._adjacent(1))
+
+    def prev_frame(self):
+        self.seek_to_frame(self._adjacent(-1))
+
+    def update_timer_interval(self):
+        rate = self.bottom_widget.fps.currentData()
+        self.settings.setValue('last_fps', rate)
+        self.fps = float(rate)
+        if self.is_playing:
+            self._schedule_tick(reset=True)
+        if self.file_list:
+            self.bottom_widget.sync_frame(self)
+        self.view.setFocus()
 
     def toggle_playback(self):
-        if not self.file_list: return
-        self.is_playing = not self.is_playing
-        if self.is_playing:
-            self.timer.start()
+        if not self.file_list:
+            return
+        if self.timeline.in_point == self.timeline.out_point:
+            self.jump_in()
+            return
+        self._set_playing(not self.is_playing)
+
+    def _set_playing(self, play):
+        if self.is_playing == play:
+            return
+        self.is_playing = play
+        self.bottom_widget.sync_play(self)
+        if play:
+            self._schedule_tick(reset=True)
         else:
             self.timer.stop()
 
-    def next_frame(self):
-        if not self.file_list: return
-        self.current_index = (self.current_index + 1) % len(self.file_list)
-        self.show_frame(self.current_index)
+    def _schedule_tick(self, reset=False):
+        # Accumulate deadlines rather than rounding every 29.97/60 fps interval down.
+        # Python 3.11 on Windows: monotonic() uses 15.6 ms GetTickCount64 ticks.
+        # perf_counter() uses QueryPerformanceCounter, also for 60/90/120 fps.
+        now = perf_counter()
+        if reset or self.deadline < now - 1 / self.fps:
+            self.deadline = now
+        self.deadline += 1 / self.fps
+        self.timer.start(max(1, round((self.deadline - now) * 1000)))
 
-    def prev_frame(self):
-        if not self.file_list: return
-        self.current_index = (self.current_index - 1) % len(self.file_list)
-        self.show_frame(self.current_index)
+    def _tick(self):
+        if not self.is_playing or self.waiting:
+            return
+        self._request(self._adjacent(1))
+        # A cache miss resumes from _frame_ready, instead of outrunning the decoder.
+        if self.is_playing and not self.waiting:
+            self._schedule_tick()
 
-    def show_frame(self, index):
-        pixmap = self.frames_ram[index]
-        if pixmap:
-            self.pixmap_item.setPixmap(pixmap)
+    def show_help_dialog(self):
+        show_help(self)
+
+    def open_export_dialog(self):
+        if not self.can_export:
+            return
+        self._set_playing(False)
+        t = self.timeline
+        bounds = f'{t.labels[t.in_point]} – {t.labels[t.out_point]}'
+        dialog = ExportDialog(self, self.view.image.size(), self.fps, bounds)
+        try:
+            if not dialog.exec():
+                return
+            files = self.file_list[t.in_point:t.out_point + 1] if dialog.selection.isChecked() else self.file_list
+            fmt = dialog.format.currentText()
+            params = dialog.params()
+        finally:
+            dialog.deleteLater()
+        ext = '.' + fmt.lower()
+        prefix = FRAME.sub(r'\1', files[0].stem).rstrip(' ._-')
+        default = files[0].with_name((prefix + '_' if prefix else '') + 'export' + ext)
+        path, _ = W.QFileDialog.getSaveFileName(self, self.text('保存文件', 'Save as'), str(default), f'{fmt} (*{ext})')
+        if not path:
+            return
+        if Path(path).suffix.lower() != ext:
+            path += ext
+            if Path(path).exists():
+                answer = W.QMessageBox.question(self, 'FramePreviewer', self.text('覆盖文件？', 'Replace file?') + '\n' + path)
+                if answer != W.QMessageBox.StandardButton.Yes:
+                    return
+        if Path(path).absolute() in self.file_list:
+            self._error(self.text('不能覆盖源帧。', 'Cannot replace a source frame.'))
+            return
+        self.start_export(files, path, params)
+
+    def start_export(self, files, path, params):
+        if self.export_thread is not None:
+            return
+        tr = self.text
+        worker = self.export_thread = ExportWorker(files, path, params)
+        progress = self.progress_dialog = W.QProgressDialog(tr('正在导出…', 'Exporting…'), tr('取消', 'Cancel'), 0, 100, self)
+        progress.setWindowTitle(tr('导出序列', 'Export sequence'))
+        progress.setWindowModality(Qt.WindowModality.WindowModal)
+        progress.setMinimumWidth(350)
+        progress.setAutoClose(False)
+        progress.setAutoReset(False)
+        progress.canceled.connect(worker.cancel)
+        worker.progress.connect(progress.setValue)
+        worker.finished.connect(self._export_finished)
+        self.title_bar.export.setEnabled(False)
+        progress.show()
+        worker.start()
+
+    @Slot()
+    def _export_finished(self):
+        worker, self.export_thread = self.export_thread, None
+        self.progress_dialog.hide()
+        self.progress_dialog.deleteLater()
+        self.title_bar.export.setEnabled(self.can_export)
+        worker.deleteLater()
+        if self.closing or worker.cancelled.is_set():
+            return
+        if worker.error:
+            self._error(self.text('导出失败：', 'Export failed: ') + worker.error[:300])
         else:
-            self.pixmap_item.setPixmap(QPixmap(self.file_list[index]))
-        self.timeline.set_data(len(self.file_list), self.timeline.cached_frames, index)
+            W.QMessageBox.information(self, self.text('导出完成', 'Export complete'), str(worker.target))
 
-    def seek_to_frame(self, index):
-        if not self.file_list: return
-        self.current_index = index
-        self.show_frame(self.current_index)
+
+def main():
+    if sys.platform == 'win32':
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('YueMoon.FramePreviewer')
+    app = W.QApplication(sys.argv)
+    app.setApplicationName('FramePreviewer')
+    app.setApplicationVersion(VERSION.lstrip('v'))
+    app.setStyle('Fusion')
+    viewer = SequenceViewer()
+    app.setWindowIcon(viewer.windowIcon())
+    app.aboutToQuit.connect(viewer.shutdown)
+    usable = viewer.screen().availableGeometry().size()
+    viewer.resize(viewer.size().boundedTo(usable * .9))
+    if len(sys.argv) > 1:
+        viewer.load_sequence(sys.argv[1])
+    viewer.show()
+    return app.exec()
 
 
 if __name__ == '__main__':
-    try:
-        myappid = 'sequenceviewer.1.0'
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(myappid)
-    except Exception:
-        pass
-    app = QApplication(sys.argv)
-    app.setStyle('Fusion')
-    viewer = SequenceViewer()
-    viewer.show()
-    sys.exit(app.exec())
+    sys.exit(main())

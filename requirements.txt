@@ -1,0 +1,7 @@
+# Python 3.11+. Only PyQt6 is required to preview ordinary images.
+PyQt6>=6.5,<7
+# FFmpeg executable for MP4/MOV/GIF exports
+imageio-ffmpeg>=0.5
+# OpenEXR preview and export
+numpy>=1.24
+opencv-python-headless>=4.8
